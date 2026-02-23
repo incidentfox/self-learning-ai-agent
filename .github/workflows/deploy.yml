@@ -1,0 +1,101 @@
+name: Build & Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      services:
+        description: "Services to build (comma-separated, or 'all')"
+        default: "all"
+        type: string
+
+env:
+  AWS_REGION: us-west-2
+  # Set this to your ECR registry (or override via vars)
+  ECR_REGISTRY: ${{ vars.ECR_REGISTRY || '103002841599.dkr.ecr.us-west-2.amazonaws.com' }}
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service:
+          - config-service
+          - learning-engine
+          - agent-service
+          - slack-bot
+          - web-ui
+          - meeting-bot
+      fail-fast: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push ${{ matrix.service }}
+        uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.service }}
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/self-learning-agents/${{ matrix.service }}:${{ github.sha }}
+            ${{ env.ECR_REGISTRY }}/self-learning-agents/${{ matrix.service }}:latest
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    # Deploy only on manual trigger (SSH requires IP allowlist in security group)
+    if: github.event_name == 'workflow_dispatch'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy to EC2 via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ubuntu
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -euo pipefail
+            cd /opt/sla
+
+            # Login to ECR
+            aws ecr get-login-password --region us-west-2 | \
+              docker login --username AWS --password-stdin 103002841599.dkr.ecr.us-west-2.amazonaws.com
+
+            export ECR_REGISTRY=103002841599.dkr.ecr.us-west-2.amazonaws.com
+            export IMAGE_TAG=${{ github.sha }}
+
+            # Pull all images
+            for svc in config-service learning-engine agent-service slack-bot web-ui meeting-bot; do
+              echo "Pulling $svc..."
+              docker pull "${ECR_REGISTRY}/self-learning-agents/${svc}:${IMAGE_TAG}" || true
+            done
+
+            # Update deploy env
+            echo "IMAGE_TAG=${IMAGE_TAG}" > .deploy_env
+            echo "ECR_REGISTRY=${ECR_REGISTRY}" >> .deploy_env
+
+            # Restart services
+            docker compose -f docker-compose.prod.yml --env-file .env --env-file .deploy_env up -d --no-build
+
+            sleep 15
+            docker compose -f docker-compose.prod.yml ps
+            echo "Deploy complete: ${IMAGE_TAG}"
