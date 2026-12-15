@@ -76,9 +76,12 @@ class KnowledgeGraph:
             return False
         entity = self._entities.pop(entity_id)
         self._graph.remove_node(entity_id)
-        name_key = entity.name.lower()
-        if name_key in self._entities_by_name:
-            self._entities_by_name[name_key].discard(entity_id)
+        for key in {entity.name.lower(), *(alias.lower() for alias in entity.aliases)}:
+            ids = self._entities_by_name.get(key)
+            if ids is not None:
+                ids.discard(entity_id)
+                if not ids:
+                    del self._entities_by_name[key]
         self.updated_at = datetime.utcnow()
         return True
 
